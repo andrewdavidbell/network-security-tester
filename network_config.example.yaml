@@ -1,0 +1,154 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# Home Network Security Assertion Tester — Configuration
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Copy this file to network_config.yaml and edit it to match your network:
+#   cp network_config.example.yaml network_config.yaml
+#
+# Then run:
+#   sudo python3 network_security_test.py --config network_config.yaml -v
+#
+# The script never modifies this file.
+
+
+# ── Trunk interface ─────────────────────────────────────────────────────────
+# The physical NIC connected to your switch's trunk port.
+#   macOS:  usually en0 or en1  (run: networksetup -listallhardwareports)
+#   Linux:  usually eth0 or enp3s0  (run: ip link show)
+
+trunk_interface: en0
+
+
+# ── VLAN definitions ────────────────────────────────────────────────────────
+# Each entry needs:
+#   vlan_id    — 802.1Q tag (0 = untagged/native)
+#   subnet     — CIDR notation
+#   gateway    — gateway IP on this VLAN
+#   test_host  — a reliably-up host IP used as probe target
+#   probe_ip   — (optional) IP to assign to the probe interface/container.
+#                Defaults to <subnet>.200 if omitted. Must be unused.
+#
+# SSH fallback fields (only needed if not using native/docker probing):
+#   ssh_probe_host, ssh_user, ssh_key
+
+vlans:
+  trusted:
+    vlan_id: 10
+    subnet: "192.169.10.0/24"
+    gateway: "192.169.10.1"
+    test_host: "192.169.10.2"
+    # probe_ip: "192.169.10.200"
+    # ssh_probe_host: "192.169.10.100"
+    # ssh_user: pi
+    # ssh_key: ~/.ssh/id_rsa
+
+  untrusted:
+    vlan_id: 20
+    subnet: "192.169.20.0/24"
+    gateway: "192.169.20.1"
+    test_host: "192.169.20.2"
+
+  guest:
+    vlan_id: 30
+    subnet: "192.169.30.0/24"
+    gateway: "192.169.30.1"
+    test_host: "192.169.30.2"
+
+
+# ── Access-policy matrix ────────────────────────────────────────────────────
+# Each rule: [source_vlan, destination_vlan, allowed]
+#   allowed: true  → traffic SHOULD reach the destination
+#   allowed: false → traffic MUST be blocked
+#
+# Unlisted pairs are not tested. Add or remove rules as needed.
+
+access_rules:
+  # Trusted — can reach untrusted, nothing else
+  - [trusted, untrusted,  true]
+  - [trusted, guest,      false]
+
+  # Untrusted — fully isolated
+  - [untrusted, trusted,  false]
+  - [untrusted, guest,    false]
+
+  # Guest — fully isolated
+  - [guest, trusted,    false]
+  - [guest, untrusted,  false]
+
+
+# ── Management endpoints ───────────────────────────────────────────────────
+# Devices whose admin interfaces should only be reachable from specific VLANs.
+
+management_endpoints:
+  - name: router
+    host: "192.169.0.1"
+    ports: [80, 443, 22]
+
+  - name: switch
+    host: "192.169.0.2"
+    ports: [80, 443]
+
+  - name: ap
+    host: "192.169.0.3"
+    ports: [80, 443]
+
+# VLANs that SHOULD be able to reach management endpoints.
+management_allowed_vlans: [trusted]
+
+
+# ── WAN firewall ───────────────────────────────────────────────────────────
+# wan_ip: leave empty to auto-detect via external service.
+# wan_allowed_ports: ports that SHOULD be open (everything else must be closed).
+# wan_scan_ports: the set of ports to probe.
+
+wan_ip: ""
+wan_allowed_ports: []
+  # - 51820  # uncomment for WireGuard
+
+wan_scan_ports:
+  - 21
+  - 22
+  - 23
+  - 25
+  - 53
+  - 80
+  - 443
+  - 445
+  - 993
+  - 995
+  - 3306
+  - 3389
+  - 5900
+  - 8080
+  - 8443
+  - 51820
+
+
+# ── DNS ────────────────────────────────────────────────────────────────────
+# expected_dns_server: the DNS server every VLAN should be using (e.g. Pi-hole).
+# assert_dns_hijack_protection: if true, verify that direct queries to 8.8.8.8
+#   and 1.1.1.1 are either blocked or transparently redirected.
+
+expected_dns_server: "192.169.10.1"
+assert_dns_hijack_protection: true
+
+
+# ── UPnP ──────────────────────────────────────────────────────────────────
+upnp_should_be_disabled: true
+
+
+# ── VLAN hopping ──────────────────────────────────────────────────────────
+native_vlan_id: 10
+hop_target_vlan_ids: [10, 20, 30]
+
+
+# ── Docker settings (Linux only) ──────────────────────────────────────────
+probe_image: "alpine:3.19"
+docker_prefix: netassert
+
+
+# ── Probe tunables ────────────────────────────────────────────────────────
+ping_timeout: 2       # seconds (Linux) / converted to ms for macOS
+ping_count: 2
+ssh_timeout: 5
+tcp_probe_ports: [22, 80, 443, 8443]
