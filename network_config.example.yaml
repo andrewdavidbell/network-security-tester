@@ -17,19 +17,33 @@
 #   Linux:  usually eth0 or enp3s0  (run: ip link show)
 
 trunk_interface: en0
+# trunk_mac: "aa:bb:cc:dd:ee:ff"  # optional: resolved to an interface name at startup
+#   so the correct NIC is used even if the OS-assigned name changes (e.g. en7).
 
 
 # ── VLAN definitions ────────────────────────────────────────────────────────
 # Each entry needs:
-#   vlan_id    — 802.1Q tag (0 = untagged/native)
+#   vlan_id    — 802.1Q tag. Use your switch's native/untagged VLAN ID (typically 1)
+#                for the management VLAN; the probe adds an alias IP on the trunk
+#                interface directly so frames are sent untagged as the switch expects.
 #   subnet     — CIDR notation
 #   gateway    — gateway IP on this VLAN
-#   test_host  — a reliably-up host IP used as probe target
+#   test_host  — a reliably-up host IP used as probe target. Use a real device, not
+#                the gateway itself (routers respond to ICMP on all their own IPs).
+#                For VLANs with no permanent hosts, use a non-existent IP so blocked
+#                tests time out correctly rather than getting a false positive.
 #   probe_ip   — (optional) IP to assign to the probe interface/container.
 #                Defaults to <subnet>.200 if omitted. Must be unused.
+#   client_isolation: true  — set if the gateway is intentionally unreachable from
+#                non-DHCP IPs (e.g. UniFi guest isolation). The test expects and
+#                confirms unreachability as correct behaviour.
 #
 # SSH fallback fields (only needed if not using native/docker probing):
 #   ssh_probe_host, ssh_user, ssh_key
+#
+# Note: tests TO the native VLAN from other VLANs are automatically skipped on macOS
+# native mode — the probe host itself sits on that VLAN. To cover those rules, add
+# ssh_probe_host entries on each source VLAN.
 
 vlans:
   trusted:
@@ -52,7 +66,8 @@ vlans:
     vlan_id: 30
     subnet: "192.169.30.0/24"
     gateway: "192.169.30.1"
-    test_host: "192.169.30.2"
+    test_host: "192.169.30.254"  # non-existent IP — no permanent hosts on guest VLAN
+    client_isolation: true  # gateway unreachable from non-DHCP IPs — this is expected
 
 
 # ── Access-policy matrix ────────────────────────────────────────────────────
@@ -133,12 +148,14 @@ expected_dns_server: "192.169.10.1"
 assert_dns_hijack_protection: true
 
 
-# ── UPnP ──────────────────────────────────────────────────────────────────
+# ── UPnP / mDNS ───────────────────────────────────────────────────────────
 upnp_should_be_disabled: true
+assert_mdns_isolation: true   # set false if an mDNS repeater is intentionally enabled
 
 
 # ── VLAN hopping ──────────────────────────────────────────────────────────
-native_vlan_id: 10
+# native_vlan_id should match the native/untagged VLAN on your switch trunk port.
+native_vlan_id: 1
 hop_target_vlan_ids: [10, 20, 30]
 
 

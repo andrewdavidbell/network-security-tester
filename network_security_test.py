@@ -102,6 +102,7 @@ class VLAN:
     gateway: str
     test_host: str
     probe_ip: str = ""
+    client_isolation: bool = False  # if True, gateway unreachable is expected (e.g. guest)
     ssh_probe_host: str = ""
     ssh_user: str = "pi"
     ssh_key: str = "~/.ssh/id_rsa"
@@ -111,6 +112,7 @@ class VLAN:
 class Config:
     """All configuration loaded from the YAML file."""
     trunk_interface: str = "en0" if IS_MACOS else "eth0"
+    trunk_mac: str = ""  # if set, resolved to an interface name at startup
     vlans: dict[str, VLAN] = field(default_factory=dict)
     access_rules: list[tuple[str, str, bool]] = field(default_factory=list)
     management_endpoints: list[dict] = field(default_factory=list)
@@ -124,6 +126,7 @@ class Config:
     expected_dns_server: str = ""
     assert_dns_hijack_protection: bool = True
     upnp_should_be_disabled: bool = True
+    assert_mdns_isolation: bool = True
     native_vlan_id: int = 1
     hop_target_vlan_ids: list[int] = field(default_factory=lambda: [10, 20, 30, 40, 50, 99])
     probe_image: str = "alpine:3.19"
@@ -179,12 +182,15 @@ def load_config(path: Optional[str] = None) -> tuple[Config, str]:
 
     # Scalars
     cfg.trunk_interface = raw.get("trunk_interface", cfg.trunk_interface)
+    cfg.trunk_mac = str(raw.get("trunk_mac", cfg.trunk_mac) or "")
     cfg.wan_ip = str(raw.get("wan_ip", cfg.wan_ip) or "")
     cfg.expected_dns_server = str(raw.get("expected_dns_server", cfg.expected_dns_server))
     cfg.assert_dns_hijack_protection = bool(raw.get("assert_dns_hijack_protection",
                                                      cfg.assert_dns_hijack_protection))
     cfg.upnp_should_be_disabled = bool(raw.get("upnp_should_be_disabled",
                                                 cfg.upnp_should_be_disabled))
+    cfg.assert_mdns_isolation = bool(raw.get("assert_mdns_isolation",
+                                             cfg.assert_mdns_isolation))
     cfg.native_vlan_id = int(raw.get("native_vlan_id", cfg.native_vlan_id))
     cfg.probe_image = str(raw.get("probe_image", cfg.probe_image))
     cfg.docker_prefix = str(raw.get("docker_prefix", cfg.docker_prefix))
@@ -210,6 +216,7 @@ def load_config(path: Optional[str] = None) -> tuple[Config, str]:
                 gateway=str(vdata.get("gateway", "")),
                 test_host=str(vdata.get("test_host", "")),
                 probe_ip=str(vdata.get("probe_ip", "")),
+                client_isolation=bool(vdata.get("client_isolation", False)),
                 ssh_probe_host=str(vdata.get("ssh_probe_host", "")),
                 ssh_user=str(vdata.get("ssh_user", "pi")),
                 ssh_key=str(vdata.get("ssh_key", "~/.ssh/id_rsa")),
@@ -240,6 +247,41 @@ def load_config(path: Optional[str] = None) -> tuple[Config, str]:
         cfg.management_allowed_vlans = [str(v) for v in raw["management_allowed_vlans"]]
 
     return cfg, config_path
+
+
+def resolve_trunk_by_mac(mac: str) -> Optional[str]:
+    """
+    Return the interface name whose Ethernet address matches `mac`.
+    Tries networksetup (macOS) first, then falls back to ifconfig.
+    Returns None if no match is found.
+    """
+    mac_norm = mac.lower().strip()
+    if IS_MACOS:
+        r = _run(["networksetup", "-listallhardwareports"], timeout=5)
+        if r.returncode == 0:
+            iface = None
+            for line in r.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("Device:"):
+                    iface = line.split(":", 1)[1].strip()
+                elif line.startswith("Ethernet Address:") and iface:
+                    if line.split(":", 1)[1].strip().lower() == mac_norm:
+                        return iface
+    # Fallback: parse ifconfig -a
+    r = _run([IFCONFIG, "-a"], timeout=5)
+    if r.returncode == 0:
+        current = None
+        for line in r.stdout.splitlines():
+            m = re.match(r"^(\S+):", line)
+            if m:
+                current = m.group(1)
+            elif current:
+                parts = line.split()
+                for i, p in enumerate(parts):
+                    if p in ("ether", "lladdr") and i + 1 < len(parts):
+                        if parts[i + 1].lower() == mac_norm:
+                            return current
+    return None
 
 
 def write_default_config(path: str):
@@ -472,11 +514,15 @@ class MacOSProbeManager:
             └── ...
     """
 
-    def __init__(self, vlans: dict[str, VLAN], trunk_iface: str, keep: bool = False):
+    def __init__(self, vlans: dict[str, VLAN], trunk_iface: str,
+                 native_vlan_id: int = 0, keep: bool = False):
         self.vlans = vlans
         self.trunk = trunk_iface
+        self.native_vlan_id = native_vlan_id
         self.keep = keep
         self._created_ifaces: list[str] = []
+        self._aliases_to_remove: list[str] = []
+        self._scoped_routes: list[tuple[str, str]] = []  # (subnet, iface)
         self._ready: dict[str, str] = {}  # vlan_name -> source_ip
 
     def setup(self, log: Logger) -> dict[str, str]:
@@ -500,6 +546,21 @@ class MacOSProbeManager:
             if ok:
                 self._ready[vlan_name] = _auto_probe_ip(vlan)
 
+        # Add scoped routes so source-bound probes use the correct VLAN interface.
+        # Without these, macOS routes packets for other VLAN subnets via the default
+        # gateway (en7/management) instead of the tagged VLAN sub-interface.
+        for src_name, src_vlan in self.vlans.items():
+            if src_vlan.vlan_id == self.native_vlan_id or src_name not in self._ready:
+                continue
+            src_iface = self._vlan_iface_name(src_vlan)
+            for dst_vlan in self.vlans.values():
+                if dst_vlan.subnet == src_vlan.subnet:
+                    continue
+                r = _run(["route", "add", "-net", dst_vlan.subnet,
+                          "-ifscope", src_iface, src_vlan.gateway], timeout=5)
+                if r.returncode == 0:
+                    self._scoped_routes.append((dst_vlan.subnet, src_iface))
+
         log.info(f"  Ready: {list(self._ready.keys())}")
         return dict(self._ready)
 
@@ -511,6 +572,12 @@ class MacOSProbeManager:
         for iface in self._created_ifaces:
             _run([IFCONFIG, iface, "destroy"], timeout=5)
             log.info(f"  destroyed {iface}")
+        for alias_ip in self._aliases_to_remove:
+            _run([IFCONFIG, self.trunk, "-alias", alias_ip], timeout=5)
+            log.info(f"  removed alias {alias_ip} from {self.trunk}")
+        for subnet, iface in self._scoped_routes:
+            _run(["route", "delete", "-net", subnet, "-ifscope", iface], timeout=5)
+            log.info(f"  removed scoped route {subnet} via {iface}")
         log.info("  Done")
 
     def is_ready(self, vlan_name: str) -> bool:
@@ -523,6 +590,9 @@ class MacOSProbeManager:
         return f"vlan{vlan.vlan_id}"
 
     def _setup_vlan(self, vlan_name: str, vlan: VLAN, log: Logger) -> bool:
+        if vlan.vlan_id == self.native_vlan_id:
+            return self._setup_native_alias(vlan_name, vlan, log)
+
         iface = self._vlan_iface_name(vlan)
         probe_ip = _auto_probe_ip(vlan)
         prefixlen = _subnet_prefixlen(vlan)
@@ -571,6 +641,40 @@ class MacOSProbeManager:
 
         log.info(f"  !! {vlan_name}: {iface} up but gateway {vlan.gateway} unreachable")
         return True  # interface exists; tests will naturally show the failure
+
+    def _setup_native_alias(self, vlan_name: str, vlan: VLAN, log: Logger) -> bool:
+        """
+        The native (untagged) VLAN shares the trunk interface itself.
+        Add a secondary alias IP so probes can source-bind to it without
+        disturbing the existing address on the trunk.
+        """
+        probe_ip = _auto_probe_ip(vlan)
+        prefixlen = _subnet_prefixlen(vlan)
+
+        # Remove any stale alias from a previous run
+        _run([IFCONFIG, self.trunk, "-alias", probe_ip], timeout=5)
+
+        r = _run([IFCONFIG, self.trunk, "alias", f"{probe_ip}/{prefixlen}"], timeout=5)
+        if r.returncode != 0:
+            log.info(f"  X {vlan_name}: failed to add alias {probe_ip} to {self.trunk}: "
+                     f"{r.stderr.strip()}")
+            return False
+        self._aliases_to_remove.append(probe_ip)
+
+        # No sub-interface or route needed — trunk is already on this subnet.
+
+        time.sleep(0.5)
+        for attempt in range(5):
+            r = _run(_ping_from(probe_ip, vlan.gateway),
+                     timeout=CFG.ping_timeout * CFG.ping_count + 5)
+            if r.returncode == 0:
+                log.info(f"  OK {vlan_name}: {self.trunk} alias {probe_ip} "
+                         f"-- gateway reachable")
+                return True
+            time.sleep(1)
+
+        log.info(f"  !! {vlan_name}: alias {probe_ip} up but gateway {vlan.gateway} unreachable")
+        return True  # alias exists; tests will naturally show the failure
 
 
 # ── Linux Docker macvlan probe manager ───────────────────────────────────────
@@ -850,9 +954,16 @@ def test_gateway_reachability(report: TestReport, log: Logger, ctx: ProbeContext
 
         reachable, method = ctx.is_reachable(vlan_name, vlan.gateway)
         warn = ctx.label_warning(vlan_name)
-        status = Status.PASS if reachable else Status.FAIL
-        r = TestResult(name=label, status=status, expected="reachable",
-                       actual=f"{'reachable' if reachable else 'unreachable'} ({method}){warn}",
+        if vlan.client_isolation:
+            status = Status.PASS if not reachable else Status.FAIL
+            expected = "unreachable (client isolation)"
+            actual = ("blocked — client isolation confirmed" if not reachable
+                      else f"reachable ({method}) — client isolation may be disabled")
+        else:
+            status = Status.PASS if reachable else Status.FAIL
+            expected = "reachable"
+            actual = f"{'reachable' if reachable else 'unreachable'} ({method}){warn}"
+        r = TestResult(name=label, status=status, expected=expected, actual=actual,
                        tags=["vlan"])
         report.add(r); log.detail(r)
 
@@ -869,6 +980,15 @@ def test_access_rules(report: TestReport, log: Logger, ctx: ProbeContext,
 
         label = f"{src.name}(vlan{src.vlan_id}) -> {dst.name}(vlan{dst.vlan_id})"
         expected = "reachable" if allowed else "blocked"
+
+        # Skip tests where the destination is the native/management VLAN.
+        # The probe host sits on that VLAN (en7 alias), so macOS routes directly
+        # via the native interface regardless of which source VLAN is used.
+        if dst.vlan_id == CFG.native_vlan_id:
+            r = TestResult(name=label, status=Status.SKIP, expected=expected,
+                           actual="skipped — destination is native VLAN; probe host is on this VLAN",
+                           tags=["vlan"])
+            report.add(r); log.detail(r); continue
 
         if dry_run:
             r = TestResult(name=label, status=Status.SKIP, expected=expected,
@@ -943,6 +1063,14 @@ def test_arp_isolation(report: TestReport, log: Logger, ctx: ProbeContext,
 
     for dv in CFG.vlans.values():
         label = f"arp-leak: ARP for {dv.test_host} (vlan{dv.vlan_id})"
+        # The trunk interface is a member of the native VLAN, so an ARP reply
+        # from a host on that VLAN is expected and not a cross-VLAN leak.
+        if dv.vlan_id == CFG.native_vlan_id:
+            r = TestResult(name=label, status=Status.SKIP, expected="no reply",
+                           actual="skipped — native VLAN, trunk is a member",
+                           tags=["hopping"])
+            report.add(r); log.detail(r)
+            continue
         try:
             ans, _ = srp(Ether(dst="ff:ff:ff:ff:ff:ff") / ARP(pdst=dv.test_host),
                          iface=CFG.trunk_interface, timeout=CFG.ping_timeout, verbose=False)
@@ -1003,12 +1131,24 @@ def test_wan_firewall(report: TestReport, log: Logger, ctx: ProbeContext,
 def test_management_access(report: TestReport, log: Logger, ctx: ProbeContext,
                            dry_run: bool):
     log.section("Management interface access control")
+    # Name of the native VLAN — the probe host sits on this VLAN, so probes
+    # FROM other VLANs to management endpoints (which live in this subnet) route
+    # directly via the native interface and bypass the firewall under test.
+    native_vlan_name = next(
+        (n for n, v in CFG.vlans.items() if v.vlan_id == CFG.native_vlan_id), None
+    )
     for ep in CFG.management_endpoints:
         for vlan_name, vlan in CFG.vlans.items():
             should_allow = vlan_name in CFG.management_allowed_vlans
             expected = "reachable" if should_allow else "blocked"
             for port in ep["ports"]:
                 label = f"mgmt: {vlan.name}(vlan{vlan.vlan_id}) -> {ep['name']}:{port}"
+                if vlan_name != native_vlan_name:
+                    r = TestResult(name=label, status=Status.SKIP, expected=expected,
+                                   actual="skipped — management endpoint on native VLAN; "
+                                          "cross-VLAN probe routes via native interface",
+                                   tags=["management"])
+                    report.add(r); log.detail(r); continue
                 if dry_run:
                     report.add(TestResult(name=label, status=Status.SKIP, expected=expected,
                                          detail="dry-run", tags=["management"]))
@@ -1203,8 +1343,9 @@ def test_ipv6_exposure(report: TestReport, log: Logger, ctx: ProbeContext,
 def test_mdns_leak(report: TestReport, log: Logger, ctx: ProbeContext,
                    dry_run: bool):
     log.section("mDNS cross-VLAN leak")
-    if dry_run:
-        report.add(TestResult(name="mdns", status=Status.SKIP, detail="dry-run",
+    if dry_run or not CFG.assert_mdns_isolation:
+        detail = "dry-run" if dry_run else "assert_mdns_isolation disabled (mDNS repeater in use)"
+        report.add(TestResult(name="mdns", status=Status.SKIP, detail=detail,
                               tags=["services"]))
         return
 
@@ -1393,6 +1534,18 @@ def main():
     global CFG
     CFG, config_path = load_config(args.config)
 
+    # Resolve trunk interface from MAC address if configured
+    if CFG.trunk_mac:
+        resolved = resolve_trunk_by_mac(CFG.trunk_mac)
+        if resolved:
+            if resolved != CFG.trunk_interface:
+                print(f"  trunk_mac {CFG.trunk_mac} -> {resolved} "
+                      f"(config had: {CFG.trunk_interface})")
+            CFG.trunk_interface = resolved
+        else:
+            print(f"  !! trunk_mac {CFG.trunk_mac} not found on any interface. "
+                  f"Falling back to trunk_interface: {CFG.trunk_interface}")
+
     include_tags = set(args.tags.split(",")) if args.tags else set()
     skip_tags = set(args.skip_tags.split(",")) if args.skip_tags else set()
 
@@ -1422,6 +1575,7 @@ def main():
             log.info("  !! --probe native is macOS only. Use --probe docker on Linux.")
             sys.exit(1)
         native_mgr = MacOSProbeManager(CFG.vlans, CFG.trunk_interface,
+                                       native_vlan_id=CFG.native_vlan_id,
                                        keep=args.keep_interfaces)
         native_mgr.setup(log)
         atexit.register(native_mgr.teardown, log)

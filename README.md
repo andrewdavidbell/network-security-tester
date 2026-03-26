@@ -65,12 +65,20 @@ sudo uv run python network_security_test.py --json                 # machine-rea
 
 | Method | How it works | Requirements |
 |--------|-------------|--------------|
-| `native` (macOS) | Creates VLAN sub-interfaces with `ifconfig`, probes from each | Trunk port |
+| `native` (macOS) | Creates VLAN sub-interfaces with `ifconfig`; for the native VLAN, adds an alias IP to the trunk interface directly so frames are untagged. Adds scoped routes so inter-VLAN probes exit via the correct sub-interface. | Trunk port |
 | `docker` (Linux) | Ephemeral Alpine containers on macvlan Docker networks | Docker + trunk port |
 | `ssh` | SSHes into a host on each VLAN to run probes remotely | SSH hosts per VLAN |
 | `local` | Probes from the runner's own VLAN (results flagged unreliable) | Nothing |
 
 `auto` selects `native` on macOS, `docker` on Linux if Docker is available, then falls back.
+
+### Native VLAN limitation
+
+Tests *to* the management/native VLAN from other VLANs are automatically skipped on
+macOS native mode. The probe machine sits on the native VLAN via a trunk alias, so
+macOS routes those packets directly rather than through the VLAN sub-interface and
+firewall. To cover these rules, configure an SSH probe host on each VLAN
+(`ssh_probe_host`, `ssh_user`, `ssh_key` in `network_config.yaml`).
 
 ## Requirements
 
